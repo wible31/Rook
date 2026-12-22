@@ -576,7 +576,7 @@ async function prepare(source, folder, staging) {
   const h264 = /^h264\b/.test(info.video || '') && /\byuv420p\b/.test(info.video);
   const aac = /^aac \(LC\)/.test(info.audio || '');
   const encoder = h264 ? null : h264Encoder(info.video || '');
-  const stagedFile = path.join(staging, 'Premiere-ready.mp4');
+  const stagedFile = path.join(staging, 'Rook-ready.mp4');
   const expected = Math.max(video, audio);
   console.log(encoder ? `Конвертирую видео в H.264 · ${encoder.description}…` : 'Подготавливаю MP4…');
   await convertWithProgress(['-y', '-xerror', '-i', input.file,
@@ -592,7 +592,7 @@ async function prepare(source, folder, staging) {
   const outputVideo = await checkedDuration(stagedFile, '0:v:0', 'видео в новом MP4', expected);
   const outputAudio = audio ? await checkedDuration(stagedFile, '0:a:0', 'звук в новом MP4', expected) : 0;
   checkLengths(outputVideo, outputAudio, expected);
-  const base = `${(input.name || path.parse(input.file).name).slice(0, 130).trim()} - Premiere`;
+  const base = `${(input.name || path.parse(input.file).name).slice(0, 130).trim()}`;
   for (let index = 1; ; index++) {
     const target = path.join(folder, `${base}${index === 1 ? '' : ` (${index})`}.mp4`);
     try {
@@ -642,7 +642,11 @@ async function processSource(source, outputFolder) {
   fs.mkdirSync(folder, { recursive: true });
   const isUrl = /^https?:\/\//i.test(source);
   const key = isUrl ? createHash('sha256').update(source).digest('hex').slice(0, 24) : null;
-  const staging = isUrl ? path.join(folder, `.premiere-video-resume-${key}`) : fs.mkdtempSync(path.join(folder, '.premiere-video-'));
+  // Preserve partial downloads from v1.0.0 and v1.0.1.
+  const legacy = isUrl && path.join(folder, `.premiere-video-resume-${key}`);
+  const staging = isUrl
+    ? (fs.existsSync(legacy) ? legacy : path.join(folder, `.rook-resume-${key}`))
+    : fs.mkdtempSync(path.join(folder, '.rook-'));
   const release = isUrl ? acquireDownloadLock(staging) : () => {};
   let complete = false;
   try {
