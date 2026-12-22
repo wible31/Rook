@@ -140,7 +140,11 @@ async function runFfmpegProgress(args, onProgress, onDiagnostic) {
     for await (const line of lines) onDiagnostic(line);
   };
   const [code] = await Promise.all([completed, report(), diagnostics()]);
-  if (code !== 0) throw new Error(`ffmpeg.exe завершился с кодом ${code}.`);
+  if (code !== 0) {
+    const error = new Error(`ffmpeg.exe завершился с кодом ${code}.`);
+    error.exitCode = code;
+    throw error;
+  }
 }
 
 async function checkedDuration(file, stream, label, expected) {
@@ -175,10 +179,10 @@ async function checkedDuration(file, stream, label, expected) {
   return seconds;
 }
 
-async function convertWithProgress(args, duration) {
+async function convertWithProgress(args, duration, offset = 0, final = true) {
   const terminal = process.stdout;
   const interactive = terminal.isTTY && process.env.TERM !== 'dumb';
-  let seconds = 0;
+  let seconds = offset;
   let speed = 0;
   let finishing = false;
   let lastPrinted = -Infinity;
@@ -200,9 +204,9 @@ async function convertWithProgress(args, duration) {
   try {
     await runFfmpegProgress(['-v', 'level+info', '-stats_period', '2', ...args], progress => {
       const time = Number(progress.out_time_us);
-      if (Number.isFinite(time)) seconds = Math.min(duration, Math.max(seconds, time / 1e6));
+      if (Number.isFinite(time)) seconds = Math.min(duration, Math.max(seconds, offset + time / 1e6));
       speed = Number.parseFloat(progress.speed);
-      if (progress.progress === 'end' || seconds >= duration - 0.1) finishing = true;
+      if (final && (progress.progress === 'end' || seconds >= duration - 0.1)) finishing = true;
       draw();
     }, line => {
       if (line.includes('moving the moov atom')) {
@@ -215,7 +219,7 @@ async function convertWithProgress(args, duration) {
         if (interactive) draw();
       }
     });
-    draw(true, true);
+    if (final) draw(true, true);
   } finally {
     if (interactive) terminal.write('\n');
   }
@@ -229,6 +233,7 @@ function checkLengths(video, audio, expected) {
   }
 }
 
+const cpuEncoder = { name: 'libx264', options: ['-preset', 'veryfast', '-crf', '18'], description: 'процессор' };
 function h264Encoder(videoInfo) {
   const [dimensions = '128x72'] = videoInfo.match(/\b\d{2,5}x\d{2,5}\b/) || [];
   const evenSize = dimensions.split('x').map(value => Math.ceil(Number(value) / 2) * 2).join('x');
@@ -240,7 +245,7 @@ function h264Encoder(videoInfo) {
   });
   return probe.status === 0
     ? { name: 'h264_nvenc', options: nvenc, description: 'NVIDIA NVENC' }
-    : { name: 'libx264', options: ['-preset', 'veryfast', '-crf', '18'], description: 'процессор' };
+    : cpuEncoder;
 }
 
 function estimatedTime(seconds) {
@@ -568,8 +573,20 @@ async function prepare(source, folder, staging) {
   const isUrl = /^https?:\/\//i.test(source);
   const input = isUrl ? await download(source, staging) : { file: path.resolve(source), duration: 0 };
   const info = mediaInfo(input.file);
-  const video = await checkedDuration(input.file, '0:v:0', 'видео в исходнике', input.duration || info.duration);
-  const audio = info.audio ? await checkedDuration(input.file, '0:a:0', 'звук в исходнике', input.duration || video) : 0;
+
+  const stat = fs.statSync(input.file);
+  const identity = createHash('sha256').update(JSON.stringify([input.file, stat.size, stat.mtimeMs, stat.birthtimeMs, stat.ino])).digest('hex').slice(0,24);
+  const parts = path.join(staging, 'parts-v1-' + identity);
+  fs.mkdirSync(parts, {recursive:true});
+  const audit = path.join(parts, 'checked.json');
+  let video, audio;
+  try { ({ video, audio } = JSON.parse(fs.readFileSync(audit, 'utf8'))); } catch {}
+  if (!(Number.isFinite(video) && video > 0 && Number.isFinite(audio) && (info.audio ? audio > 0 : audio === 0))) {
+    video = await checkedDuration(input.file, '0:v:0', 'видео в исходнике', input.duration || info.duration);
+    audio = info.audio ? await checkedDuration(input.file, '0:a:0', 'звук в исходнике', input.duration || video) : 0;
+    checkLengths(video, audio, input.duration);
+    fs.writeFileSync(audit, JSON.stringify({video,audio}));
+  } else console.log('Исходник не изменился. Использую сохранённую проверку.');
   if (isUrl && !audio) throw new Error('В загрузке отсутствует звуковая дорожка.');
   checkLengths(video, audio, input.duration);
 
@@ -577,13 +594,64 @@ async function prepare(source, folder, staging) {
   const aac = /^aac \(LC\)/.test(info.audio || '');
   const encoder = h264 ? null : h264Encoder(info.video || '');
   const stagedFile = path.join(staging, 'Rook-ready.mp4');
+  // An interruption after linking the final output must never overwrite that output.
+  if (fs.existsSync(stagedFile) && fs.statSync(stagedFile).nlink > 1) fs.unlinkSync(stagedFile);
   const expected = Math.max(video, audio);
-  console.log(encoder ? `Конвертирую видео в H.264 · ${encoder.description}…` : 'Подготавливаю MP4…');
-  await convertWithProgress(['-y', '-xerror', '-i', input.file,
-    '-map', '0:v:0', '-map', '0:a:0?', '-c:v', encoder?.name || 'copy',
-    ...(encoder ? [...encoder.options, '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-pix_fmt', 'yuv420p'] : []),
-    '-c:a', aac ? 'copy' : 'aac', ...(aac ? [] : ['-b:a', '256k']),
-    '-movflags', '+faststart', stagedFile], expected);
+
+  const audioOptions = audio ? ['-c:a', aac ? 'copy' : 'aac', ...(aac ? [] : ['-b:a', '256k'])] : [];
+  const outputOptions = [...audioOptions, '-movflags', '+faststart', stagedFile];
+  if (!encoder) {
+    console.log('Подготавливаю MP4…');
+    await convertWithProgress(['-y', '-xerror', '-i', input.file, '-map', '0:v:0', '-map', '0:a:0?', '-c:v', 'copy', ...outputOptions], expected);
+  } else {
+    const interval = 300;
+    const count = Math.max(1, Math.ceil(video / interval));
+    const previous = path.join(staging, 'retry-cpu.flag');
+    let codec = fs.existsSync(previous) ? cpuEncoder : encoder;
+    const list = [];
+    let resumed = false;
+    for (let i = 0; i < count; i++) {
+      const start = i * interval;
+      const last = i === count - 1;
+      const length = Math.min(interval, video - start);
+      const name = 'video-' + i + '.mp4';
+      const file = path.join(parts, name);
+      const temp = path.join(parts, 'writing-' + process.pid + '.mp4');
+      list.push('file ' + name);
+      if (!last) list.push('duration ' + interval);
+      const valid = candidate => {
+        try {
+          const meta = mediaInfo(candidate);
+          return /^h264\b/.test(meta.video) && meta.duration > 0 && Math.abs(meta.duration - length) < 1;
+        } catch { return false; }
+      };
+      if (fs.existsSync(file) && valid(file)) { resumed = true; continue; }
+      if (resumed) console.log('Продолжаю с ' + elapsedTime(start * 1000));
+      resumed = false;
+      const encode = async () => {
+        console.log('Фрагмент ' + (i+1) + '/' + count + ' · ' + codec.description);
+        await convertWithProgress(['-y','-xerror', ...(fs.existsSync(previous) ? ['-threads','1'] : []),
+          '-ss', String(start), '-i', input.file, ...(last ? [] : ['-t',String(interval)]),
+          '-map','0:v:0','-c:v', codec.name, ...codec.options, '-vf','pad=ceil(iw/2)*2:ceil(ih/2)*2',
+          '-pix_fmt','yuv420p','-fps_mode','passthrough','-video_track_timescale','90000',temp], video, start, false);
+        if (!valid(temp)) throw new Error('Фрагмент не прошёл проверку длительности. Готовые части сохранены.');
+        fs.renameSync(temp,file);
+      };
+      try { await encode(); } catch (error) {
+        if (codec.name !== 'h264_nvenc' || (error.exitCode >>> 0) !== 0xc0000005) throw error;
+        fs.writeFileSync(previous,'0xc0000005');
+        codec = cpuEncoder;
+        console.warn('Сбой FFmpeg. Повторяю текущий фрагмент на процессоре.');
+        await encode();
+      }
+    }
+    const manifest = path.join(parts,'video.ffconcat');
+    fs.writeFileSync(manifest, list.join('\n') + '\n');
+    console.log('Собираю готовые фрагменты в MP4…');
+    await convertWithProgress(['-y','-xerror','-f','concat','-safe','1','-i',manifest,
+      ...(audio ? ['-i',input.file] : []),'-map','0:v:0', ...(audio ? ['-map','1:a:0'] : []),
+      '-c:v','copy', ...outputOptions],expected);
+  }
 
   const output = mediaInfo(stagedFile);
   if (!/^h264\b/.test(output.video || '') || (audio && !/^aac \(LC\)/.test(output.audio || ''))) {
@@ -596,7 +664,11 @@ async function prepare(source, folder, staging) {
   for (let index = 1; ; index++) {
     const target = path.join(folder, `${base}${index === 1 ? '' : ` (${index})`}.mp4`);
     try {
-      fs.copyFileSync(stagedFile, target, fs.constants.COPYFILE_EXCL);
+      try { fs.linkSync(stagedFile, target); }
+      catch (err) {
+        if (err.code === 'EEXIST') throw err;
+        fs.copyFileSync(stagedFile, target, fs.constants.COPYFILE_EXCL);
+      }
       return { file: target, elapsedMs: input.elapsedMs };
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
@@ -641,22 +713,24 @@ async function processSource(source, outputFolder) {
   }
   fs.mkdirSync(folder, { recursive: true });
   const isUrl = /^https?:\/\//i.test(source);
-  const key = isUrl ? createHash('sha256').update(source).digest('hex').slice(0, 24) : null;
+  const key = createHash('sha256').update(isUrl ? source : path.resolve(source)).digest('hex').slice(0, 24);
   // Preserve partial downloads from v1.0.0 and v1.0.1.
   const legacy = isUrl && path.join(folder, `.premiere-video-resume-${key}`);
   const staging = isUrl
     ? (fs.existsSync(legacy) ? legacy : path.join(folder, `.rook-resume-${key}`))
-    : fs.mkdtempSync(path.join(folder, '.rook-'));
-  const release = isUrl ? acquireDownloadLock(staging) : () => {};
+    : path.join(folder, '.rook-local-' + key);
+  const release = acquireDownloadLock(staging);
   let complete = false;
   try {
-    if (isUrl) fs.mkdirSync(staging, { recursive: true });
+    fs.mkdirSync(staging, { recursive: true });
     const result = await prepare(source, folder, staging);
     console.log(`\nГотовый файл:\n${result.file}`);
     if (result.elapsedMs !== undefined) console.log(`Время скачивания  ${elapsedTime(result.elapsedMs)}`);
     complete = true;
   } catch (error) {
-    if (isUrl && fs.existsSync(staging) && fs.readdirSync(staging).some(name => name.startsWith('source '))) {
+    if (fs.existsSync(staging) && fs.readdirSync(staging).some(name => name.startsWith('parts-v1-'))) {
+      console.error('Готовые фрагменты сохранены. Для продолжения укажите ту же ссылку или путь.');
+    } else if (isUrl && fs.existsSync(staging) && fs.readdirSync(staging).some(name => name.startsWith('source '))) {
       console.error(error.code === 'DOWNLOAD_CANCELLED'
         ? 'Полученные данные сохранены.'
         : 'Полученные данные сохранены. Повторите ту же ссылку, чтобы продолжить загрузку.');
@@ -664,7 +738,7 @@ async function processSource(source, outputFolder) {
     throw error;
   } finally {
     try {
-      if (!isUrl || complete) fs.rmSync(staging, { recursive: true, force: true });
+      if (complete) fs.rmSync(staging, { recursive: true, force: true });
     } finally {
       release();
     }
