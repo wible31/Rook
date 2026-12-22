@@ -19,6 +19,10 @@ _---~            |     |  .   /+++++++\    . | .   |         ~---_
 -~--~                   ~---__|,--~'                  ~~----_____-~'   `~----~
 ~~~
 
+<p align="center">
+  <a href="https://github.com/wible31/Rook/releases/latest/download/Rook-Windows-x64.zip"><img src="./download.svg" alt="Скачать Rook для Windows x64" width="286"></a>
+</p>
+
 Загрузчик и конвертер для Windows x64. Выбирает лучшее доступное качество, готовит MP4 (H.264 и AAC) и показывает прогресс и примерное оставшееся время.
 
 ## Запуск
