@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $stage = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
-$package = Join-Path $stage 'Premiere Video'
+$package = Join-Path $stage 'Rook'
 $runtime = New-Item -ItemType Directory -Force -Path "$package/runtime"
 $node = 'node-v26.13.1-win-x64'
 if (!$NodeZip) {
@@ -16,6 +16,6 @@ try {
     [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry("$node/node.exe"), "$runtime/node.exe")
     [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry("$node/LICENSE"), "$runtime/Node.js LICENSE.txt")
 } finally { $archive.Dispose() }
-Copy-Item 'Premiere Video.js','Premiere Video.cmd','release.json','Папка сохранения.txt','Как пользоваться.txt' $package
-Compress-Archive -Path $package -DestinationPath 'Premiere-Video-Windows-x64.zip' -Force
-Get-FileHash 'Premiere-Video-Windows-x64.zip'
+Copy-Item 'Rook.js','Rook.cmd','release.json','Папка сохранения.txt','Как пользоваться.txt' $package
+Compress-Archive -Path $package -DestinationPath 'Rook-Windows-x64.zip' -Force
+Get-FileHash 'Rook-Windows-x64.zip'

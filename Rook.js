@@ -18,9 +18,14 @@ function versionParts(tag) {
   return /^v?(\d+)\.(\d+)\.(\d+)$/.exec(tag)?.slice(1).map(Number);
 }
 
+const config = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'release.json'), 'utf8')) || {}; }
+  catch { return {}; }
+})();
+const brand = versionParts(config.version) ? 'ROOK v' + versionParts(config.version).join('.') : 'ROOK';
+
 async function checkForUpdate() {
   try {
-    const config = JSON.parse(fs.readFileSync(path.join(__dirname, 'release.json'), 'utf8'));
     if (!/^[\w-]+\/[\w.-]+$/.test(config.repository)) return;
     const current = versionParts(config.version);
     if (!current) return;
@@ -36,7 +41,7 @@ async function checkForUpdate() {
     if (changeAt < 0 || latest[changeAt] <= current[changeAt]) return;
 
     const url = `https://github.com/${config.repository}/releases/tag/${release.tag_name}`;
-    const state = path.join(process.env.LOCALAPPDATA || process.env.APPDATA, 'Premiere Video');
+    const state = path.join(process.env.LOCALAPPDATA || process.env.APPDATA, 'Rook');
     const marker = path.join(state, 'last-update.txt');
     const key = `${config.repository}@${release.tag_name}`;
     if (fs.existsSync(marker) && fs.readFileSync(marker, 'utf8').trim() === key) return;
@@ -278,7 +283,7 @@ async function showDownload(args, signal, elapsed) {
   const terminal = process.stdout;
   const interactive = terminal.isTTY && process.env.TERM !== 'dumb';
 
-  const marker = 'PREMIERE_PROGRESS ';
+  const marker = 'ROOK_PROGRESS ';
   const log = [];
   let title = 'Получаю данные о видео';
   let percent;
@@ -305,7 +310,7 @@ async function showDownload(args, signal, elapsed) {
     for (const line of log.slice(-(logRows + 1))) {
       for (let offset = 0; offset < line.length; offset += width) recent.push(line.slice(offset, offset + width));
     }
-    const space = showCastle ? '\n' : '\n'.repeat(Math.max(1, Math.floor((height - panel.length - logRows - 2) / 2)));
+    const space = showCastle ? '' : '\n'.repeat(Math.max(1, Math.floor((height - panel.length - logRows - 3) / 2)));
     const timer = center(`Прошло  ${elapsedTime(elapsed())}`.slice(0, width));
     const heading = 'Сообщения загрузчика'.slice(0, width);
     const header = (showCastle ? [...panel, heading] : [...panel, '', heading]).join('\n');
@@ -314,7 +319,8 @@ async function showDownload(args, signal, elapsed) {
       if (line.startsWith('ERROR:')) return `\x1b[31m${line}\x1b[0m`;
       return line;
     });
-    terminal.write(`\x1b[H\x1b[2J${art}${timer}${space}${header}\n${messages.join('\n')}`);
+    const banner = center(brand.slice(0, width));
+    terminal.write(`\x1b[H\x1b[2J\x1b[1;96m${banner}\x1b[0m\n${art}${timer}${space}${header}\n${messages.join('\n')}`);
   }
 
   function update(rawLine) {
@@ -663,7 +669,10 @@ async function processSource(source, outputFolder) {
 
 async function main() {
   const [arg, outputFolder] = process.argv.slice(2);
-  if (!arg) await checkForUpdate();
+  if (!arg) {
+    console.log(brand);
+    await checkForUpdate();
+  }
   for (;;) {
     let value = arg;
     if (!value) {
