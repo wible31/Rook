@@ -1,0 +1,8 @@
+runtime/
+*.zip
+*.mp4
+*.mkv
+*.part
+*.log
+cookies*.txt
+.premiere-video-*/
