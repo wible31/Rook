@@ -193,8 +193,8 @@ async function convertWithProgress(args, duration, offset = 0, final = true) {
     const width = Math.min(28, Math.max(4, (terminal.columns || 80) - 46));
     const percent = done ? 100 : Math.min(99.9, 100 * seconds / duration);
     const filled = Math.floor(width * percent / 100);
-    const status = done ? 'Запись MP4 завершена'
-      : finishing ? 'Завершаю запись MP4…'
+    const status = done ? 'Запись завершена'
+      : finishing ? 'Завершаю запись…'
       : `Осталось ≈ ${speed > 0 && seconds > 0 ? elapsedTime(Math.ceil((duration - seconds) / speed) * 1000) : 'уточняется'}`;
     const line = `[${'━'.repeat(filled)}${'─'.repeat(width - filled)}] ${percent.toFixed(1)}% · ${status}`;
     if (interactive) terminal.write(`\r\x1b[2K${line}`);
@@ -310,22 +310,24 @@ async function showDownload(args, signal, elapsed) {
       : [center(progress.slice(0, width)), center(timing.slice(0, width))];
     const panel = [center(title.slice(0, width)), center(bar, barWidth), ...status,
       center('P — пауза · Ctrl+C — отмена'.slice(0, width))];
-    const logRows = Math.max(1, Math.min(9, showCastle ? height - castle.length - panel.length - 2 : height - 9));
+    const fixedRows = panel.length + (showCastle ? castle.length + 3 : 4);
+    const logRows = Math.max(0, Math.min(9, height - fixedRows));
     const recent = [];
     for (const line of log.slice(-(logRows + 1))) {
       for (let offset = 0; offset < line.length; offset += width) recent.push(line.slice(offset, offset + width));
     }
-    const space = showCastle ? '' : '\n'.repeat(Math.max(1, Math.floor((height - panel.length - logRows - 3) / 2)));
+    const space = '\n'.repeat(showCastle ? 1 : 1 + Math.max(0, Math.floor((height - fixedRows - logRows) / 2)));
     const timer = center(`Прошло  ${elapsedTime(elapsed())}`.slice(0, width));
     const heading = 'Сообщения загрузчика'.slice(0, width);
     const header = (showCastle ? [...panel, heading] : [...panel, '', heading]).join('\n');
-    const messages = recent.slice(-logRows).map(line => {
+    const messages = recent.slice(Math.max(0, recent.length - logRows)).map(line => {
       if (line.startsWith('WARNING:')) return `\x1b[33m${line}\x1b[0m`;
       if (line.startsWith('ERROR:')) return `\x1b[31m${line}\x1b[0m`;
       return line;
     });
     const banner = center(brand.slice(0, width));
-    terminal.write(`\x1b[H\x1b[2J\x1b[1;96m${banner}\x1b[0m\n${art}${timer}${space}${header}\n${messages.join('\n')}`);
+    const screen = [`\x1b[1;96m${banner}\x1b[0m\n${art}${timer}${space}${header}`, ...messages].join('\n');
+    terminal.write('\x1b[H\x1b[2J' + screen.split('\n').slice(0, height).join('\n'));
   }
 
   function update(rawLine) {
@@ -412,14 +414,88 @@ async function showDownload(args, signal, elapsed) {
   }
 }
 
-async function download(url, dir) {
+const resolutions = [0, 2160, 1440, 1080, 720, 480, 360, 240, 144];
+const qualityName = value => value ? value + 'p' : 'Максимум';
+
+async function chooseQuality(dir) {
+  const file = path.join(dir, 'quality.txt');
+  if (fs.readdirSync(dir).some(name => name.startsWith('source '))) {
+    const saved = fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0;
+    if (!resolutions.includes(saved)) throw new Error('Не удалось прочитать сохранённое качество.');
+    console.log('Продолжаю загрузку · ' + qualityName(saved));
+    return saved;
+  }
+  if (!process.stdin.isTTY) return 0;
+  const menu = readline.createInterface({input: process.stdin, output: process.stdout});
+  const stop = new AbortController();
+  menu.on('SIGINT', () => stop.abort());
+  try {
+    console.log('\nКачество видео');
+    console.log('  1  Максимум (Enter)     2  2160p (4K)     3  1440p (2K)');
+    console.log('  4  1080p                5  720p           6  480p');
+    console.log('  7  360p                 8  240p           9  144p');
+    console.log('Если точного разрешения нет, выберу лучшее ниже него или минимум из доступных.');
+    for (;;) {
+      const answer = (await menu.question('Номер или разрешение (например, 720p): ', { signal: stop.signal })).trim().toLowerCase();
+      const value = !answer ? 0 : /^[1-9]$/.test(answer) ? resolutions[Number(answer) - 1]
+        : /^[24][kк]$/.test(answer) ? (answer[0] === '4' ? 2160 : 1440)
+        : /^\d{3,4}[pр]?$/.test(answer) ? parseInt(answer, 10) : NaN;
+      if (!resolutions.includes(value)) {
+        console.log('Выберите пункт от 1 до 9 или нажмите Enter.');
+        continue;
+      }
+      fs.writeFileSync(file, String(value));
+      console.log('Выбрано · ' + qualityName(value));
+      return value;
+    }
+  } catch (error) {
+    if (!stop.signal.aborted) throw error;
+    throw Object.assign(new Error('Выбор качества отменён.'), {code: 'DOWNLOAD_CANCELLED'});
+  } finally { menu.close(); }
+}
+
+async function chooseFormat(dir) {
+  const formats = ['mp4', 'mkv', 'mov'];
+  const file = path.join(dir, 'format.txt');
+  if (fs.existsSync(file) && fs.readdirSync(dir).some(name => /^(source |parts-v1-)/.test(name))) {
+    const saved = fs.readFileSync(file, 'utf8').trim();
+    if (formats.includes(saved)) {
+      console.log('Сохранённый формат · ' + saved.toUpperCase());
+      return saved;
+    }
+  }
+  if (!process.stdin.isTTY) return 'mp4';
+  const menu = readline.createInterface({input: process.stdin, output: process.stdout});
+  const stop = new AbortController();
+  menu.on('SIGINT', () => stop.abort());
+  try {
+    console.log('\nФормат готового видео · H.264 / AAC');
+    console.log('  1  MP4 (Enter)     2  MKV     3  MOV');
+    for (;;) {
+      const answer = (await menu.question('Номер или формат: ', {signal: stop.signal})).trim().toLowerCase();
+      const format = !answer ? 'mp4' : /^[1-3]$/.test(answer) ? formats[Number(answer)-1] : answer;
+      if (!formats.includes(format)) {
+        console.log('Введите 1, 2, 3 или название формата.');
+        continue;
+      }
+      fs.writeFileSync(file, format);
+      console.log('Выбрано · ' + format.toUpperCase());
+      return format;
+    }
+  } catch (error) {
+    if (!stop.signal.aborted) throw error;
+    throw Object.assign(new Error('Выбор формата отменён.'), {code: 'DOWNLOAD_CANCELLED'});
+  } finally { menu.close(); }
+}
+
+async function download(url, dir, quality) {
   const meta = path.join(dir, 'metadata.txt');
   if (fs.existsSync(meta)) {
     try {
       const cached = readDownloadMetadata(meta, dir);
       if (path.basename(cached.file).startsWith('source [') && fs.statSync(cached.file).size > 0) {
         mediaInfo(cached.file);
-        console.log('Готовая загрузка найдена на диске. Перехожу к проверке и подготовке MP4.');
+        console.log('Готовая загрузка найдена на диске. Перехожу к проверке.');
         return cached;
       }
     } catch (error) {
@@ -440,7 +516,7 @@ async function download(url, dir) {
     '--retries', 'infinite', '--fragment-retries', 'infinite',
     '--js-runtimes', `node:${process.execPath}`, '--ffmpeg-location', ffmpeg,
     '-f', 'bv*+ba/b', '--format-sort-force',
-    '-S', 'res,fps,hdr:SDR,+vcodec:avc,lang,+acodec:m4a', '--merge-output-format', 'mkv',
+    '-S', (quality ? 'res:' + quality : 'res') + ',fps,hdr:SDR,+vcodec:avc,lang,+acodec:m4a', '--merge-output-format', 'mkv',
     '--windows-filenames', '--newline', '--progress-delta', '0.5',
     '-P', `home:${dir}`, '-o', 'source [%(id)s].%(ext)s',
     '--print-to-file', 'after_move:%(filepath)j\n%(duration)j\n%(title)j\n%(id)j', meta, '--', url];
@@ -454,6 +530,7 @@ async function download(url, dir) {
   let pickBrowser;
   let allowSameSession;
   const cancel = () => {
+    if (isCancelled) return;
     isCancelled = true;
     activeAttempt?.abort(cancelled);
     wake?.();
@@ -571,7 +648,9 @@ function readDownloadMetadata(meta, dir) {
 
 async function prepare(source, folder, staging) {
   const isUrl = /^https?:\/\//i.test(source);
-  const input = isUrl ? await download(source, staging) : { file: path.resolve(source), duration: 0 };
+  const quality = isUrl ? await chooseQuality(staging) : 0;
+  const format = await chooseFormat(staging);
+  const input = isUrl ? await download(source, staging, quality) : { file: path.resolve(source), duration: 0 };
   const info = mediaInfo(input.file);
 
   const stat = fs.statSync(input.file);
@@ -593,15 +672,15 @@ async function prepare(source, folder, staging) {
   const h264 = /^h264\b/.test(info.video || '') && /\byuv420p\b/.test(info.video);
   const aac = /^aac \(LC\)/.test(info.audio || '');
   const encoder = h264 ? null : h264Encoder(info.video || '');
-  const stagedFile = path.join(staging, 'Rook-ready.mp4');
+  const stagedFile = path.join(staging, 'Rook-ready.' + format);
   // An interruption after linking the final output must never overwrite that output.
   if (fs.existsSync(stagedFile) && fs.statSync(stagedFile).nlink > 1) fs.unlinkSync(stagedFile);
   const expected = Math.max(video, audio);
 
   const audioOptions = audio ? ['-c:a', aac ? 'copy' : 'aac', ...(aac ? [] : ['-b:a', '256k'])] : [];
-  const outputOptions = [...audioOptions, '-movflags', '+faststart', stagedFile];
+  const outputOptions = [...audioOptions, ...(format === 'mkv' ? [] : ['-movflags', '+faststart']), stagedFile];
   if (!encoder) {
-    console.log('Подготавливаю MP4…');
+    console.log('Подготавливаю ' + format.toUpperCase() + '…');
     await convertWithProgress(['-y', '-xerror', '-i', input.file, '-map', '0:v:0', '-map', '0:a:0?', '-c:v', 'copy', ...outputOptions], expected);
   } else {
     const interval = 300;
@@ -647,7 +726,7 @@ async function prepare(source, folder, staging) {
     }
     const manifest = path.join(parts,'video.ffconcat');
     fs.writeFileSync(manifest, list.join('\n') + '\n');
-    console.log('Собираю готовые фрагменты в MP4…');
+    console.log('Собираю готовые фрагменты в ' + format.toUpperCase() + '…');
     await convertWithProgress(['-y','-xerror','-f','concat','-safe','1','-i',manifest,
       ...(audio ? ['-i',input.file] : []),'-map','0:v:0', ...(audio ? ['-map','1:a:0'] : []),
       '-c:v','copy', ...outputOptions],expected);
@@ -657,12 +736,12 @@ async function prepare(source, folder, staging) {
   if (!/^h264\b/.test(output.video || '') || (audio && !/^aac \(LC\)/.test(output.audio || ''))) {
     throw new Error('Готовый файл не прошёл проверку кодеков.');
   }
-  const outputVideo = await checkedDuration(stagedFile, '0:v:0', 'видео в новом MP4', expected);
-  const outputAudio = audio ? await checkedDuration(stagedFile, '0:a:0', 'звук в новом MP4', expected) : 0;
+  const outputVideo = await checkedDuration(stagedFile, '0:v:0', 'видео в новом файле', expected);
+  const outputAudio = audio ? await checkedDuration(stagedFile, '0:a:0', 'звук в новом файле', expected) : 0;
   checkLengths(outputVideo, outputAudio, expected);
   const base = `${(input.name || path.parse(input.file).name).slice(0, 130).trim()}`;
   for (let index = 1; ; index++) {
-    const target = path.join(folder, `${base}${index === 1 ? '' : ` (${index})`}.mp4`);
+    const target = path.join(folder, `${base}${index === 1 ? '' : ` (${index})`}.${format}`);
     try {
       try { fs.linkSync(stagedFile, target); }
       catch (err) {
@@ -755,6 +834,13 @@ async function main() {
     let value = arg;
     if (!value) {
       const prompt = readline.createInterface({ input: process.stdin, output: process.stdout });
+      // Repeated Ctrl+C after cancellation must stay inside the prompt, not reach cmd.exe.
+      prompt.on('SIGINT', () => {
+        if (prompt.line) {
+          prompt.write(null, {ctrl: true, name: 'e'});
+          prompt.write(null, {ctrl: true, name: 'u'});
+        }
+      });
       try {
         value = await prompt.question('Вставьте ссылку или путь к видео и нажмите Enter: ');
       } finally {
